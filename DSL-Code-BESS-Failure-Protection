@@ -1,0 +1,103 @@
+! ============================================================
+! INPUTS EXPECTED:
+!   pl          - load power [MW]
+!   ppv         - PV power [MW]
+!   pbess       - measured BESS power [MW]
+!   SOC         - State of charge of the battery 
+!   pbess_ref   - BESS power reference/setpoint [MW]
+!   pmax_discharg - max discharge power of BESS [MW]
+! ============================================================
+
+! VARIABLES INITIALIZING
+inc(faulttimer)=0
+inc(tripstate)=0
+inc(pgridhold)=pl-ppv-pbess
+inc(pbesshold)=pbess
+inc(pvhold)=ppv
+inc(pbessf)=0
+inc(active_mem)=0
+
+
+s = time()
+
+! PARAMETERS
+pratedconverter = 3.5   ! MVA
+tdetect          = 0.01   ! s, debounce time before confirming outage
+
+! Sample-and-hold tracking
+thold = 0.005             ! 5 ms tracking time
+khold = 1/thold           ! 200 1/s
+
+! BESS measurement filter
+tbessf = 0.005            ! 5 ms filter time constant
+kbessf = 1/tbessf         ! 200 1/s
+
+! Previous-operation memory
+tonactive  = 0.20          ! Time to qualify BESS as previously active [s]
+toffactive = 0.80          ! Decay time of active-operation memory [s]
+
+! Detection thresholds
+pactive = 0.05            ! BESS is considered active above this [MW]
+pzero   = 0.025             ! BESS output considered near zero [MW]
+
+! --- Sample & hold of pre-fault grid and battery contribution ---
+pgridcalc = pl-ppv-pbess
+
+! --- Outage detection (fallback: sustained pbess/pbessref mismatch) ---
+pbessdev = abs(pbess - pbesshold)
+pbessf. = kbessf*(pbess-pbessf)
+
+##############################################################
+
+! OUTAGE-DISCRIMINATION CONDITIONS
+
+! The BESS controller is still requesting significant power.
+ref_active = select(abs(pbess)>pactive,1,0)
+
+! Actual BESS power has collapsed close to zero.
+power_near_zero = select(abs(pbessf)<pzero,1,0)
+
+active_mem. = select(abs(pbessf)>pactive, select(active_mem<1, (1-active_mem)/tonactive, 0), select(active_mem>0, -active_mem/toffactive, 0))
+
+was_active = select(active_mem>0.7, 1, 0)
+
+mismatch = select(s>2.and.was_active>0.5.and.ref_active<0.5.and.power_near_zero>0.5, 1, 0)
+
+! Anti-windup timer: derivative is gated at 0/tdetect so the state can't overshoot
+faulttimer. = select(mismatch>0.5, select(faulttimer<tdetect,1,0), select(faulttimer>0,-5,0))
+trip_detected = select(faulttimer>=tdetect,1,0)
+! Self-holding input for the outage latch.
+trip_latch_input = select(trip_detected > 0.5 .or. tripstate > 0.01, 1, 0)
+! Latched outage state
+tripstate. = select(trip_latch_input > 0.5, 500*(1-tripstate), 0)
+! Binary latched outage flag.
+outageflag = select(tripstate > 0.5, 1, 0)
+
+##############################################################
+
+! FREEZE LOGIC - decoupled from trip confirmation
+! Fires at the same instant pbess drops belowthreshold, no waiting for pbessf to decay.
+! it's momentary and unlatched until a real trip is confirmed.
+freeze_candidate = select(ref_active<0.5 .and. was_active>0.5, 1, 0)
+
+! Freeze while candidate is active OR once the trip is confirmed -
+! the tripstate OR-term guarantees the hold stays frozen permanently
+! after latching, even if was_active later decays to 0.
+freeze_hold = select(freeze_candidate>0.5 .or. tripstate>0.5, 1, 0)
+
+pgridhold. = select(freeze_hold>0.5, 0, khold*(pgridcalc-pgridhold))
+pbesshold. = select(freeze_hold>0.5, 0, khold*(pbess-pbesshold))
+pvhold.    = select(freeze_hold>0.5, 0, khold*(ppv-pvhold))
+
+pvloss = select(pvhold>ppv, pvhold-ppv, 0)
+
+##############################################################
+
+! NORMAL CONTROL LAW
+percpg     = pg_sup*(pl-ppv) ! Percentage of the difference is supplied by the grid
+! In case we have enough SOC, the load is supported by the PV, BESS and a percentage of the grid
+! In case SOC < 0.15, the full diference of the ppv and the pload is supported entirely by the grid
+prefnormal = select(SOC>=0.15, select(pl-ppv<=0.5, percpg/pratedconverter, -(pl-ppv-pmax_discharg)/pratedconverter), -(pl-ppv)/pratedconverter)
+
+! FINAL REFERENCE
+pref = select(tripstate>0.5, -(pgridhold+pbesshold+pvloss)/pratedconverter, prefnormal)
