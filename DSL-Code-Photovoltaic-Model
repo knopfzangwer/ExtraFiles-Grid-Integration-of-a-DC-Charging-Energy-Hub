@@ -1,0 +1,130 @@
+# Photovoltaic model DSL equations
+
+1. Initialization
+! Initialization
+inc(Umpp_array)=Umpp*nSerialModules  
+inc(I) = Iarray/nParallelModules
+inc0(theta)=25      ! 25°C, STC 
+
+
+! PV Array:
+vardef(nParallelModules) = ;'Number'
+vardef(nSerialModules) = ;'Number'
+
+! Currents
+vardef(Iarray)='A';'Array Current'
+vardef(I)='A';'String Current'
+
+! Voltages
+vardef(Vdc)='V';'Voltage of PV Array'
+vardef(U)='V';'Voltage of PV Module'
+
+! Solar Radiation
+vardef(E)='W/m²';'Solar Radiation'
+
+! Temperature
+vardef(theta)='°C';'Module Temperature'
+
+! Variables of Module (internal block)
+vardef(Ul0)   = 'V';'Open-circuit Voltage (STC) of Module'
+vardef(Ik0)   = 'A';'Short-ciruit Current (STC) of Module'
+vardef(Umpp0) = 'V';'MPP Voltage (STC) of Module'
+vardef(Impp0) = 'A';'MPP Current (STC) of Module'
+
+vardef(Ul)   = 'V';'Open-circuit Voltage of Module'
+vardef(Ik)   = 'A';'Short-ciruit Current of Module'
+vardef(Umpp) = 'V';'MPP Voltage of Module'
+vardef(Impp) = 'A';'MPP Current of Module'
+vardef(Pmpp) = 'A';'Power of Module at MPP'
+
+vardef(au) = '1/K';'Temperature correction factor (voltage)'
+vardef(ai) = '1/K';'Temperature correction factor (current)'
+
+vardef(P) = 'W';'Power of Module'
+
+#################################################################################################################
+#################################################################################################################
+
+2. Main PV model calculation
+!------------------------------------------!
+!  Model of a Photovoltaic Module          !
+!     - Current Voltage Characteristic     !
+!     - Dependency of Solar Radiation,     !
+!       valid for E >> 1 W/m²              !
+!     - Dependency of Module Temperature   !
+!------------------------------------------!
+
+!vardef(Ul0)   = 'V';   'Open-circuit Voltage (STC)'
+!vardef(Ik0)   = 'A';   'Short-ciruit Current (STC)'
+!vardef(Umpp0) = 'V';   'MPP Voltage (STC)'
+!vardef(Impp0) = 'A';   'MPP Current (STC)'
+!vardef(au)    = '1/K'; 'Temperature correction factor (voltage)'
+!vardef(ai)    = '1/K'; 'Temperature correction factor (current)'
+
+!vardef(Ul)    = 'V'; 'Open-circuit Voltage'
+!vardef(Ik)    = 'A'; 'Short-ciruit Current'
+
+!vardef(Umpp)  = 'V'; 'MPP Voltage'
+!vardef(Impp)  = 'A'; 'MPP Current'
+!vardef(Pmpp)  = 'W'; 'Power at MPP'
+
+!vardef(U)     = 'V'; 'Voltage'
+!vardef(I)     = 'A'; 'Current'
+!vardef(P)     = 'W'; 'Power'
+
+! Limits
+limits(Ul0)   = (0,]
+limits(Umpp0) = (0,]
+limits(Impp0) = (0,]
+limits(Ik0)   = (0,]
+limits(E)     = [0,]
+
+
+inc(E)=1000
+
+! Constants
+inc(lnEstc) = ln(1000)                          ! ln of E at STC
+inc(ImppIk) = ln(1-Impp0/Ik0)
+
+! Physically-based minimum irradiance for valid MPPT operation
+! (Cut-in irradiance: 50-100 W/m2)
+inc(Emin) = 100
+
+! Small voltage margin to bound c1 away from zero, expressed as a
+! fraction of Ul0 (represents the finite slope near the knee of the
+! I-V curve; keeps c2 from diverging as Umpp and Ul both -> 0)
+inc(c1eps) = 0.01*Ul0
+
+! Empirical constant c_U to avoid colapsing at low irradiance
+inc(c_U) = 0.005*Ul0
+
+!----------------------------------          
+! Equations
+! Temperature Dependency:
+tempCorrU = 1+au*(theta-25)                     ! Voltage Correction Factor
+tempCorrI = 1+ai*(theta-25)                     ! Current Correction Factor
+
+! Open-circuit voltage:
+E_help  = max(E, Emin)                           ! to avoid ln(0) in next equation
+lnEquot = select(E>Emin, ln(E_help)/lnEstc, 0.0) ! ln(E)/ln(1000W/m²), if E > 1W/m² 
+Ul = Ul0*tempCorrU + c_U*lnEquot                 ! Open-circuit voltage dependent from E and theta
+
+! Short-circuit current:
+Ik = select(E>Emin, Ik0*E/1000*tempCorrI, 0.0)     ! Current generation only if E>1 (limitation of model)
+
+! Maximum Power Point (0.9 here is just a empirical constant):
+Umpp = Umpp0*tempCorrU + 0.9*c_U*lnEquot           ! MPP voltage dependent from E and theta
+Impp = select(E>Emin, Impp0*E/1000*tempCorrI, 0.0) ! Current generation only if E>1 (limitation of model)
+Pmpp = Umpp * Impp
+
+! Current: 
+! I = Isc*(1 - exp((ln(1-Impp/Isc)*(U-U0))/(Umpp-U0)))
+! Internal Variables:
+c1_raw = select(Ul>0, Umpp - Ul, -1.0) 
+c1 = select(Ul>0, min(c1_raw, -c1eps), -1.0)                     ! to avoid division by 0 in equation for c2              
+c2 = select(Ul>0, select(c1<0, ln(1-Impp/Ik)/c1, 0.0), 0.0)
+! Current output (output signal)
+I = max(Ik*(1-exp(c2*(min(Ul,U)-Ul))),0.0)           ! Blocking diode function included by max- and min-function
+
+! Power:
+P = U * I
